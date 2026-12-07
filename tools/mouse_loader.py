@@ -33,9 +33,15 @@ def _process_headers(mouse_dir, files):
     for fname in files:
         m = _SESSION_RE.match(fname)
         key = (pd.to_datetime(m['date'], format='%m%d%y'), int(m['segment']), m['session'])
-        df = pd.read_csv(f'{mouse_dir}/{fname}', sep='\t',
-                         names=['Key', 'Data'], index_col='Key')
-        columns[key] = df['Data']
+        df = pd.read_csv(f'{mouse_dir}/{fname}', sep='\t', names=['Value', 'Data'])
+
+        # Each header block is written twice per file: keep one copy, but fail if the copies disagree
+        conflicts = df.groupby('Value')['Data'].nunique()
+        if (conflicts > 1).any():
+            raise ValueError(
+                f"Conflicting duplicate header values in {fname}: {conflicts[conflicts > 1].index.tolist()}"
+            )
+        columns[key] = df.drop_duplicates('Value').set_index('Value')['Data']
     return pd.concat(columns, axis=1, names=['Date', 'Segment', 'Session'])
 
 def load_type(mouse_dir, startdate, enddate, type):
