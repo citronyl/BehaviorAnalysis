@@ -1,6 +1,7 @@
 import os
 import pandas as pd
 import gspread
+from tqdm.auto import tqdm
 from googleapiclient.discovery import build
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from google.auth.transport.requests import AuthorizedSession
@@ -95,8 +96,9 @@ def download_labeled_folder(creds, folder_name, local_dest='/content/data', max_
             executor.submit(_download_single_file, session, fid, path)
             for fid, path in files_to_download
         ]
-        for future in as_completed(futures):
-            future.result()  # surfaces any download errors immediately
+        for future in tqdm(as_completed(futures), total=len(futures), 
+                           desc=f"Downloading {folder_name}", unit="file"):
+            future.result()
 
     print(f"Finished downloading to {target_dir}")
     return target_dir
@@ -109,7 +111,7 @@ def load_shared_drive_sheet(creds, folder_name, sheet_name, worksheet_name=None)
     safe_name = sheet_name.replace("'", "\\'")
     # Locate the exact Google Sheet inside that specific folder
     query = (
-        f"name = '{sheet_name}' and "
+        f"name = '{safe_name}' and "
         f"'{folder_id}' in parents and "
         f"mimeType = 'application/vnd.google-apps.spreadsheet' and "
         f"trashed = false"
@@ -132,4 +134,5 @@ def load_shared_drive_sheet(creds, folder_name, sheet_name, worksheet_name=None)
     spreadsheet = gc.open_by_key(files[0]['id'])
     worksheet = spreadsheet.worksheet(worksheet_name) if worksheet_name else spreadsheet.sheet1
 
+    print(f"Sheet {sheet_name} successfully loaded.")
     return pd.DataFrame(worksheet.get_all_records())
