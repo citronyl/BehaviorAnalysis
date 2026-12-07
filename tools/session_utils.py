@@ -1,9 +1,9 @@
 import os
-import io
 import pandas as pd
 import gspread
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from google.auth.transport.requests import AuthorizedSession
 
 # might want to hide later, but not high priority right now
 # can use colab secrets in the future
@@ -34,12 +34,11 @@ def _find_folder_id(drive_service, folder_name, parent_id=None):
         raise FileNotFoundError(f"Folder '{folder_name}' not found in Shared Drive.")
     return files[0]['id']
 
-def _download_folder_recursive(drive_service, folder_id, local_dir):
-    """Recursively downloads all standard files inside a folder to local disk."""
+def _collect_files_recursive(drive_service, folder_id, local_dir, file_list):
+    """Recursively collects (file_id, local_path) tuples without downloading yet."""
     os.makedirs(local_dir, exist_ok=True)
-    page_token = None # or use SHARED_DRIVE_ID directly
+    page_token = None
 
-    # this skips drive shortcuts but we don't have those in our drive yet so that's a later problem
     while True:
         results = drive_service.files().list(
             q=f"'{folder_id}' in parents and trashed = false",
@@ -57,33 +56,49 @@ def _download_folder_recursive(drive_service, folder_id, local_dir):
             mime_type = item['mimeType']
 
             if mime_type == 'application/vnd.google-apps.folder':
-                _download_folder_recursive(drive_service, item['id'], item_path)
+                _collect_files_recursive(drive_service, item['id'], item_path, file_list)
             elif mime_type.startswith('application/vnd.google-apps.'):
-                print(f"Skipping native Workspace file: {item['name']}")
-            elif os.path.exists(item_path):
-                print(f"Already exists, skipping: {item_path}")
-            else:
-                print(f"Downloading: {item_path}")
-                request = drive_service.files().get_media(
-                    fileId=item['id'], supportsAllDrives=True
-                )
-                with io.FileIO(item_path, 'wb') as fh:
-                    downloader = MediaIoBaseDownload(fh, request)
-                    done = False
-                    while not done:
-                        _, done = downloader.next_chunk()
+                continue
+            elif not os.path.exists(item_path):
+                file_list.append((item['id'], item_path))
 
         page_token = results.get('nextPageToken')
         if not page_token:
             break
 
 
-def download_labeled_folder(creds, folder_name, local_dest='/content/data'):
-    """Finds a named folder in a Shared Drive and downloads its contents locally."""
+def _download_single_file(session, file_id, item_path):
+    """Downloads a single file using a thread-safe AuthorizedSession."""
+    url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=True"
+    resp = session.get(url)
+    resp.raise_for_status()
+    with open(item_path, 'wb') as f:
+        f.write(resp.content)
+
+
+def download_labeled_folder(creds, folder_name, local_dest='/content/data', max_workers=10):
+    """Finds a named folder in a Shared Drive and downloads its contents in parallel."""
     drive_service = build('drive', 'v3', credentials=creds)
     folder_id = _find_folder_id(drive_service, folder_name)
     target_dir = os.path.join(local_dest, folder_name)
-    _download_folder_recursive(drive_service,  folder_id, target_dir)
+
+    files_to_download = []
+    _collect_files_recursive(drive_service, folder_id, target_dir, files_to_download)
+    print(f"Found {len(files_to_download)} new files to download...")
+
+    if not files_to_download:
+        return target_dir
+
+    session = AuthorizedSession(creds)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(_download_single_file, session, fid, path)
+            for fid, path in files_to_download
+        ]
+        for future in as_completed(futures):
+            future.result()  # surfaces any download errors immediately
+
+    print(f"Finished downloading to {target_dir}")
     return target_dir
 
 
@@ -91,7 +106,7 @@ def load_shared_drive_sheet(creds, folder_name, sheet_name, worksheet_name=None)
     """Finds a Google Sheet inside a specific Shared Drive folder and returns a DataFrame."""
     drive_service = build('drive', 'v3', credentials=creds)
     folder_id = _find_folder_id(drive_service, folder_name)
-
+    safe_name = sheet_name.replace("'", "\\'")
     # Locate the exact Google Sheet inside that specific folder
     query = (
         f"name = '{sheet_name}' and "
