@@ -69,12 +69,13 @@ def _collect_files_recursive(drive_service, folder_id, local_dir, file_list):
 
 
 def _download_single_file(session, file_id, item_path):
-    """Downloads a single file using a thread-safe AuthorizedSession."""
     url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=True"
     resp = session.get(url)
     resp.raise_for_status()
-    with open(item_path, 'wb') as f:
+    tmp_path = item_path + ".part"
+    with open(tmp_path, 'wb') as f:
         f.write(resp.content)
+    os.replace(tmp_path, item_path)
 
 
 def download_labeled_folder(creds, folder_name, local_dest='/content/data', max_workers=10):
